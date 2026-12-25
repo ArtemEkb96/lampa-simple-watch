@@ -1,7 +1,7 @@
 /* Simple Watch for Lampa. Local experimental plugin; no external telemetry. */
 (function (root) {
     'use strict';
-    var VERSION = '0.1.18';
+    var VERSION = '0.1.20';
     function movieKey(movie) { return (movie.source || 'tmdb') + ':' + (movie.original_name || movie.first_air_date || movie.name ? 'tv:' : 'movie:') + (movie.id || norm(movie.original_title || movie.original_name || movie.title || movie.name) + ':' + year(movie)); }
     function selectedEpisode(saved, requestedSeason, requestedEpisode) {
         var season = Number(requestedSeason) || Number(saved.season) || 1;
@@ -70,12 +70,37 @@
         if (!badges.some(function (b) {return b.kind === 'quality';})) add('Качество не указано','neutral');
         return badges;
     }
+    var ROMAN_PARTS = {i:'1',ii:'2',iii:'3',iv:'4',v:'5',vi:'6',vii:'7',viii:'8',ix:'9',x:'10'};
     function norm(s) { return String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9]+/g, ' ').trim(); }
+    function normMatch(s) {
+        return norm(s)
+            .replace(/\b(часть|part)\s+(i|ii|iii|iv|v|vi|vii|viii|ix|x)\b/g, function (_, w, r) { return w + ' ' + ROMAN_PARTS[r]; })
+            .replace(/\s+(ii|iii|iv|vi|vii|viii)\b/g, function (_, r) { return ' ' + ROMAN_PARTS[r]; });
+    }
+    function filmixQueries(movie) {
+        var list = [], seen = Object.create(null);
+        function push(q) {
+            q = String(q || '').replace(/\s+/g, ' ').trim();
+            var k = norm(q);
+            if (!k || seen[k]) return;
+            seen[k] = true; list.push(q);
+        }
+        var primary = movie && (movie.title || movie.name);
+        var original = movie && (movie.original_title || movie.original_name);
+        push(primary);
+        push(original);
+        [primary, original].forEach(function (src) {
+            if (!src) return;
+            var stripped = String(src).replace(/(?:\s*[:.\-–—]\s*|\s+)(?:часть|part)\s+(?:\d+|[ivx]+|первая|вторая|третья)\s*$/i, '').trim();
+            if (stripped && norm(stripped).length >= 4) push(stripped);
+        });
+        return list;
+    }
     function year(c) { return parseInt(c.year || String(c.release_date || c.first_air_date || c.alt_name || '').match(/(?:19|20)\d{2}/), 10) || 0; }
     function match(cards, movie) {
-        var names = [movie.title, movie.name, movie.original_title, movie.original_name].map(norm).filter(Boolean);
+        var names = [movie.title, movie.name, movie.original_title, movie.original_name].map(normMatch).filter(Boolean);
         var exact = cards.filter(function (c) {
-            return [c.title, c.name, c.original_title].some(function (n) { return names.indexOf(norm(n)) >= 0; }) && (!year(movie) || year(c) === year(movie));
+            return [c.title, c.name, c.original_title].some(function (n) { return names.indexOf(normMatch(n)) >= 0; }) && (!year(movie) || year(c) === year(movie));
         });
         return exact.length === 1 ? exact[0] : null;
     }
@@ -515,7 +540,7 @@
             return function(){network.clear();};
         };});
     }
-    var pure = {norm: norm, year: year, match: match, streams: streams, cap: cap, sortTorrents: sortTorrents, torrentInfoHash:torrentInfoHash, movieKey:movieKey, selectedEpisode:selectedEpisode, progressLabel:progressLabel, torrentBadges:torrentBadges,voiceMark:voiceMark,voiceSelection:voiceSelection,prioritizeTorrents:prioritizeTorrents,usedTorrent:usedTorrent,torrentMatch:torrentMatch,seedCount:seedCount,displayTorrents:displayTorrents,torrentIdentities:torrentIdentities,seedLabel:seedLabel,seedBadges:seedBadges,trackerName:trackerName,trackerSpecs:trackerSpecs,scrapeUrl:scrapeUrl,hashBinary:hashBinary,decodeScrape:decodeScrape,scrapeCounts:scrapeCounts,probeTracker:probeTracker,createTorrentCollection:createTorrentCollection,parserSearches:parserSearches,createTrackerProbe:createTrackerProbe,trackerBackend:trackerBackend,trackerHeaders:trackerHeaders};
+    var pure = {norm: norm, normMatch: normMatch, filmixQueries: filmixQueries, year: year, match: match, streams: streams, cap: cap, sortTorrents: sortTorrents, torrentInfoHash:torrentInfoHash, movieKey:movieKey, selectedEpisode:selectedEpisode, progressLabel:progressLabel, torrentBadges:torrentBadges,voiceMark:voiceMark,voiceSelection:voiceSelection,prioritizeTorrents:prioritizeTorrents,usedTorrent:usedTorrent,torrentMatch:torrentMatch,seedCount:seedCount,displayTorrents:displayTorrents,torrentIdentities:torrentIdentities,seedLabel:seedLabel,seedBadges:seedBadges,trackerName:trackerName,trackerSpecs:trackerSpecs,scrapeUrl:scrapeUrl,hashBinary:hashBinary,decodeScrape:decodeScrape,scrapeCounts:scrapeCounts,probeTracker:probeTracker,createTorrentCollection:createTorrentCollection,parserSearches:parserSearches,createTrackerProbe:createTrackerProbe,trackerBackend:trackerBackend,trackerHeaders:trackerHeaders};
     if (typeof module === 'object' && module.exports) { module.exports = pure; return; }
     if (root.KVNWatch) return;
     var L, $, API = 'http://filmixapp.cyou/api/v2/', watchCards = new WeakMap();
@@ -687,22 +712,48 @@
             progress.toggleClass('kvn-done',progressLabel(ep)==='✓ Просмотрено');
         }
         function episodeTitle(s,e) {var item=(historyRead(historyKey).episodes || {})[s+':'+e];return 'Серия '+e+(progressLabel(item) ? ' · '+progressLabel(item) : '');}
-        function refreshFocus() { if (active && !dead && L.Controller.enabled().name === 'content') L.Controller.collectionSet(html); }
+        function refreshFocus() {
+            if (!active || dead || L.Controller.enabled().name !== 'content') return;
+            L.Controller.collectionSet(html);
+            if (last && !$.contains(html[0], last)) {
+                var fallback = filmBody.find('.selector')[0] || torBody.find('.selector')[0] || controls.find('.selector')[0];
+                if (fallback) L.Controller.collectionFocus(fallback, html);
+            }
+        }
         function crossColumn(direction) {
             var from = direction === 'right' ? filmBody : torBody;
             var to = direction === 'right' ? torBody : filmBody;
             var rows = from.find('.selector'), index = rows.index(last);
             if (index < 0) return false;
             var targets = to.find('.selector');
-            if (targets.length) L.Controller.collectionFocus(targets.eq(Math.min(index, targets.length - 1))[0], html);
-            return true;
+            if (targets.length) {
+                L.Controller.collectionFocus(targets.eq(Math.min(index, targets.length - 1))[0], html);
+                return true;
+            }
+            return direction === 'right';
         }
         function activate() {
             if (dead) return; active = true;
             L.Controller.add('content', {
                 toggle: function () { L.Controller.collectionSet(html); L.Controller.collectionFocus(last && $.contains(html[0], last) ? last : false, html); },
-                up: function () { if (root.Navigator.canmove('up')) root.Navigator.move('up'); else L.Controller.toggle('head'); },
-                down: function () { root.Navigator.move('down'); },
+                up: function () {
+                    if (root.Navigator.canmove('up')) { root.Navigator.move('up'); return; }
+                    if (filmBody.find('.selector').index(last) === 0 || torBody.find('.selector').index(last) === 0) {
+                        var topControls = controls.find('.selector');
+                        if (topControls.length) { L.Controller.collectionFocus(topControls.eq(0)[0], html); return; }
+                    }
+                    L.Controller.toggle('head');
+                },
+                down: function () {
+                    if (controls.find('.selector').index(last) >= 0) {
+                        var filmRows = filmBody.find('.selector'), torRows = torBody.find('.selector');
+                        if (!filmRows.length && torRows.length) { L.Controller.collectionFocus(torRows.eq(0)[0], html); return; }
+                        if (root.Navigator.canmove('down')) { root.Navigator.move('down'); return; }
+                        var below = filmRows[0] || torRows[0];
+                        if (below) { L.Controller.collectionFocus(below, html); return; }
+                    }
+                    root.Navigator.move('down');
+                },
                 left: function () { if (crossColumn('left')) return; if (root.Navigator.canmove('left')) root.Navigator.move('left'); else L.Controller.toggle('menu'); },
                 right: function () { if (!crossColumn('right')) root.Navigator.move('right'); },
                 back: function () { L.Activity.backward(); }
@@ -814,13 +865,32 @@
                 if (!p || !p.user_data || !p.user_data.login) { accountState = 'login'; updateAccount(); filmBody.empty(); message(filmBody, 'Нужно заново подключить Filmix.'); action(filmBody, 'Получить код устройства', '', account); refreshFocus(); return; }
                 profile = p.user_data;
                 accountState = 'ok'; updateAccount();
-                fx.get('search', {story: movie.title || movie.name || movie.original_title}, token(), function (found) {
+                var queries = filmixQueries(movie), merged = [], seenIds = Object.create(null), okCount = 0;
+                function finishSearch() {
+                    if (!okCount) return filmError();
+                    filmBody.empty(); message(filmBody, merged.length ? 'Уточните название в Filmix:' : 'Filmix не нашёл это название. Торренты доступны справа.');
+                    merged.slice(0, 12).forEach(function (c) { action(filmBody, c.title || c.name, String(year(c) || ''), function () { loadPost(c, gen); }); }); refreshFocus();
+                }
+                function nextQuery(idx) {
                     if (dead || gen !== generation) return;
-                    var cards = Array.isArray(found) ? found : found && (found.results || found.data) || [], exact = match(cards, movie);
-                    if (exact) return loadPost(exact, gen);
-                    filmBody.empty(); message(filmBody, cards.length ? 'Уточните название в Filmix:' : 'Filmix не нашёл это название. Торренты доступны ниже.');
-                    cards.slice(0, 12).forEach(function (c) { action(filmBody, c.title || c.name, String(year(c) || ''), function () { loadPost(c, gen); }); }); refreshFocus();
-                }, function () { if (!dead && gen === generation) filmError(); });
+                    if (idx >= queries.length) return finishSearch();
+                    fx.get('search', {story: queries[idx]}, token(), function (found) {
+                        if (dead || gen !== generation) return;
+                        okCount++;
+                        var cards = Array.isArray(found) ? found : found && (found.results || found.data) || [];
+                        cards.forEach(function (c) {
+                            var key = c && c.id != null ? 'id:' + c.id : norm(c && (c.title || c.name)) + ':' + year(c || {});
+                            if (c && !seenIds[key]) { seenIds[key] = true; merged.push(c); }
+                        });
+                        var exact = match(merged, movie);
+                        if (exact) return loadPost(exact, gen);
+                        nextQuery(idx + 1);
+                    }, function () {
+                        if (dead || gen !== generation) return;
+                        nextQuery(idx + 1);
+                    });
+                }
+                if (!queries.length) { okCount = 1; finishSearch(); } else nextQuery(0);
             }, function () { if (!dead && gen === generation) { accountState = 'unknown'; updateAccount(); filmError(); } });
         }
         function renderTorrents(showAll) {
