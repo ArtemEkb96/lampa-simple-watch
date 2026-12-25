@@ -1,7 +1,89 @@
+/* Local structured view of Simple Watch. Never exports playback URLs or account data. */
+(function(root,factory){
+    if(typeof module==='object' && module.exports)module.exports=factory;
+    else root.KVNWatchAssistantFactory=factory;
+}(typeof window==='object'?window:globalThis,function(options){
+    'use strict';
+    var stamp='',entries=[],page=null,filters={},serial=0;
+    var instance='watch_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10);
+    function text(v){return String(v==null?'':v).replace(/[\u0000-\u001f]/g,' ').slice(0,300);}
+    function safe(v){v=text(v);return /(?:https?|wss?):\/\/|magnet:|[?&](?:token|key|password)=/i.test(v)?'':v;}
+    function normal(v){return text(v).toLowerCase().replace(/ё/g,'е');}
+    function error(s){throw new Error(s);}
+    function validate(a){
+        var allowed=['provider','query','quality','voice','hdr','codec','min_seeds','sort','offset','limit'];
+        if(!a || typeof a!=='object' || Object.keys(a).some(function(k){return allowed.indexOf(k)<0;}))error('invalid_watch_filter');
+        ['query','voice','codec'].forEach(function(k){if(k in a && (typeof a[k]!=='string' || a[k].length>200 || /[\u0000-\u001f]/.test(a[k])))error('invalid_watch_filter');});
+        if(a.provider && ['filmix','torrent','all'].indexOf(a.provider)<0)error('invalid_watch_provider');
+        if('quality' in a && [0,480,720,1080,1440,2160].indexOf(a.quality)<0)error('invalid_watch_quality');
+        if(a.hdr && ['HDR','HDR10','HDR10+','HLG','Dolby Vision','SDR'].indexOf(a.hdr)<0)error('invalid_watch_hdr');
+        if(a.sort && ['quality','seeds','size'].indexOf(a.sort)<0)error('invalid_watch_sort');
+        [['offset',0,100000],['limit',1,30],['min_seeds',0,10000000]].forEach(function(v){if(v[0] in a && (!Number.isInteger(a[v[0]]) || a[v[0]]<v[1] || a[v[0]]>v[2]))error('invalid_watch_filter');});
+    }
+    function state(){
+        var data=options.read();
+        if(!data || data.dead)error('watch_not_active');
+        var next=JSON.stringify([data.generation,data.torrentGeneration,data.season,data.episode,data.episodeFilter,data.filmStatus,data.torrentStatus,data.streams.length,data.torrents.length]);
+        if(stamp!==next){
+            stamp=next;serial++;entries=[];page=null;
+            function add(dto,row){dto.ref=instance+'_'+serial+'_'+entries.length;entries.push({dto:dto,row:row});}
+            data.streams.forEach(function(r){
+                if(data.series && (r.season!==data.season || r.episode!==data.episode))return;
+                add({provider:'filmix',title:safe(r.voice),voice:safe(r.voice),quality:Number(r.quality)||null,labels:options.badges({Title:r.voice}).map(function(b){return safe(b.label);}).filter(function(v){return v!=='Качество не указано';}).slice(0,12),
+                    quality_basis:'provider',season:r.season,episode:r.episode},r);
+            });
+            data.torrents.forEach(function(r){
+                var badges=options.badges(r),labels=badges.map(function(b){return safe(b.label);});
+                var q=labels.find(function(v){return /^(4K|1440p|1080p|720p|SD)$/.test(v);});
+                var videos=Array.isArray(r.ffprobe)?r.ffprobe:r.ffprobe && r.ffprobe.streams || [];
+                var technical=!!(videos.some(function(v){return v.codec_type==='video' && (v.width || v.height) && !/^(mjpeg|png)$/.test(v.codec_name || '') && !(v.disposition && v.disposition.attached_pic);}) || r.general && r.general.resolution || r.info && r.info.quality);
+                add({provider:'torrent',title:safe(r.Title),tracker:safe(r.Tracker),quality:q?({'4K':2160,'1440p':1440,'1080p':1080,'720p':720,SD:480}[q]):null,
+                    quality_basis:technical?'metadata':'title',labels:labels.slice(0,12),
+                    size_bytes:Number(r.Size)>0?Number(r.Size):null,seeds:options.seeds(r),seed_details:options.seedDetails(r),
+                    episode_match:data.series?options.episodeMatch(r.Title,data.season,data.episodeFilter):'match'},r);
+            });
+        }
+        return data;
+    }
+    function snapshot(){
+        var data=state(), all=entries.map(function(e){return e.dto;});
+        var selected=all.filter(function(r){
+            if(filters.provider && filters.provider!=='all' && r.provider!==filters.provider)return false;
+            if(filters.query && normal(r.title).indexOf(normal(filters.query))<0)return false;
+            if('quality' in filters && (filters.quality===0?r.quality!==null:r.quality!==filters.quality))return false;
+            if(filters.voice && normal(r.voice || r.title).indexOf(normal(filters.voice))<0)return false;
+            if(filters.codec && !(r.labels || []).some(function(s){return normal(s)===normal(filters.codec);}))return false;
+            if(filters.hdr && !(r.labels || []).some(function(s){return filters.hdr==='HDR'?/^(HDR|HLG|Dolby Vision)/.test(s):s===filters.hdr;}))return false;
+            if('min_seeds' in filters && (r.seeds===null || r.seeds===undefined || r.seeds<filters.min_seeds))return false;
+            return true;
+        });
+        var key={quality:'quality',seeds:'seeds',size:'size_bytes'}[filters.sort || 'quality'];
+        selected.sort(function(a,b){return (b[key]==null?-1:b[key])-(a[key]==null?-1:a[key]);});
+        var offset=filters.offset || 0,limit=filters.limit || 10;
+        page=selected.slice(offset,offset+limit);
+        var summary=data.torrentSummary || {}, provider=filters.provider || 'all';
+        var torrentComplete=data.torrentStatus==='ready' && !summary.pending && !summary.failures;
+        var complete=(provider==='torrent' || data.filmStatus==='ready') && (provider==='filmix' || torrentComplete);
+        return {instance:instance,revision:serial,title:safe(data.title),season:data.series?data.season:0,episode:data.series?data.episode:0,
+            episode_filter:data.episodeFilter,filmix_status:data.filmStatus,torrent_status:data.torrentStatus,
+            pending:summary.pending || 0,failures:summary.failures || 0,complete:complete,
+            total:all.length,matched:selected.length,unknown_quality:all.filter(function(r){return (provider==='all'||r.provider===provider) && r.quality===null;}).length,
+            offset:offset,limit:limit,has_more:offset+page.length<selected.length,filters:Object.assign({},filters),items:page};
+    }
+    return {snapshot:snapshot,find:function(args){validate(args);filters=Object.assign({},args);return snapshot();},
+        select:function(ref){
+            var oldStamp=stamp,oldPage=page;state();
+            if(oldStamp!==stamp || !oldPage || !oldPage.some(function(r){return r.ref===ref;}))error('stale_watch_reference');
+            var entry=entries.find(function(e){return e.dto.ref===ref;});if(!entry)error('stale_watch_reference');
+            options.select(entry.dto.provider,entry.row);
+            return {ref:ref,status:'requested_not_playback_confirmed'};
+        }};
+}));
+
 /* Simple Watch for Lampa. Local experimental plugin; no external telemetry. */
 (function (root) {
     'use strict';
-    var VERSION = '0.1.20';
+    var VERSION = '0.1.21';
     function movieKey(movie) { return (movie.source || 'tmdb') + ':' + (movie.original_name || movie.first_air_date || movie.name ? 'tv:' : 'movie:') + (movie.id || norm(movie.original_title || movie.original_name || movie.title || movie.name) + ':' + year(movie)); }
     function selectedEpisode(saved, requestedSeason, requestedEpisode) {
         var season = Number(requestedSeason) || Number(saved.season) || 1;
@@ -684,6 +766,7 @@
         var season = selection.season, episode = selection.episode, isSeries = !!(movie.name || movie.first_air_date || movie.original_name);
         // Playback history restores the episode, but only the filter menu enables episode filtering.
         var episodeFilter = 0;
+        var filmStatus='idle', torrentStatus='idle';
         var fx = new Filmix(), generation = 0, torrentGeneration = 0, allStreams = [], torrentRows = null, post = null, profile = null, torrentCollection, torrentSummary, accountButton, accountState = 'checking';
         var html = $('<div class="kvn-watch"></div>'), heading = $('<div class="kvn-heading"></div>').appendTo(html);
         $('<div class="kvn-title"></div>').text(movie.title || movie.name || 'Смотреть').appendTo(heading);
@@ -849,25 +932,28 @@
             report('filmix_results', {count: rows.length}); refreshFocus();
         }
         function loadPost(card, gen) {
+            filmStatus='loading';
             filmBody.empty(); message(filmBody, 'Загружаем варианты Filmix…');
             fx.get('post/' + encodeURIComponent(card.id), {}, token(), function (p) {
                 if (dead || gen !== generation) return;
-                post = p || {}; allStreams = streams(post, cap(profile)); drawControls(); drawStreams();
+                filmStatus='ready'; post = p || {}; allStreams = streams(post, cap(profile)); drawControls(); drawStreams();
             }, function () { if (!dead && gen === generation) filmError(); });
         }
-        function filmError() { filmBody.empty(); message(filmBody, 'Filmix сейчас не отвечает. Можно выбрать торрент или повторить запрос.'); action(filmBody, 'Повторить Filmix', '', loadFilmix); report('filmix_error'); refreshFocus(); }
+        function filmError() { filmStatus='error'; filmBody.empty(); message(filmBody, 'Filmix сейчас не отвечает. Можно выбрать торрент или повторить запрос.'); action(filmBody, 'Повторить Filmix', '', loadFilmix); report('filmix_error'); refreshFocus(); }
         function loadFilmix() {
+            filmStatus=token()?'loading':'login_required';
             var gen = ++generation; post = null; profile = null; accountState = token() ? 'checking' : 'login'; allStreams = []; filmBody.empty(); drawControls();
             if (!token()) { message(filmBody, 'Подключите свою подписку по коду устройства.'); action(filmBody, 'Подключить Filmix', '', account); refreshFocus(); return; }
             message(filmBody, 'Проверяем аккаунт Filmix…');
             fx.get('user_profile', {}, token(), function (p) {
                 if (dead || gen !== generation) return;
-                if (!p || !p.user_data || !p.user_data.login) { accountState = 'login'; updateAccount(); filmBody.empty(); message(filmBody, 'Нужно заново подключить Filmix.'); action(filmBody, 'Получить код устройства', '', account); refreshFocus(); return; }
+                if (!p || !p.user_data || !p.user_data.login) { filmStatus='login_required'; accountState = 'login'; updateAccount(); filmBody.empty(); message(filmBody, 'Нужно заново подключить Filmix.'); action(filmBody, 'Получить код устройства', '', account); refreshFocus(); return; }
                 profile = p.user_data;
                 accountState = 'ok'; updateAccount();
                 var queries = filmixQueries(movie), merged = [], seenIds = Object.create(null), okCount = 0;
                 function finishSearch() {
                     if (!okCount) return filmError();
+                    filmStatus = merged.length ? 'needs_title_choice' : 'ready';
                     filmBody.empty(); message(filmBody, merged.length ? 'Уточните название в Filmix:' : 'Filmix не нашёл это название. Торренты доступны справа.');
                     merged.slice(0, 12).forEach(function (c) { action(filmBody, c.title || c.name, String(year(c) || ''), function () { loadPost(c, gen); }); }); refreshFocus();
                 }
@@ -902,10 +988,7 @@
                         var identity=metadataIdentity(r);
                         var match=isSeries ? torrentMatch(r.Title,season,episodeFilter) : 'match';
                         var tile=action(torBody, r.Title || 'Раздача', [size, match==='unknown' ? 'Сезон не указан' : '', r.Tracker || ''].filter(Boolean).join(' · '), function () {
-                            var hash=torrentInfoHash(r),choice=hash ? 'btih:'+hash : identity;
-                            var used=Object.assign({},historyRead(historyKey).torrentsUsed || {});used[choice]=true;
-                            remember({source:'Торренты',torrent:choice,torrentsUsed:used});pendingTorrent={key:historyKey,identity:identity};
-                            L.Torrent.back(function () {var recent=historyRead(historyKey);if(isSeries){if(recent.season && recent.season!==season) episodeFilter=0;season=recent.season || season;episode=recent.episode || episode;}drawControls();activate();}); L.Torrent.start(r, movie);
+                            playTorrent(r);
                         });
                         var badges=$('<div class="kvn-tags"></div>').insertAfter(tile.find('.kvn-row-title'));
                         rowBadges(r,movie).forEach(function (b) {$('<span class="kvn-tag"></span>').addClass('kvn-tag-'+b.kind).text(b.label).appendTo(badges);});
@@ -924,6 +1007,7 @@
                     refreshFocus();
         }
         function loadTorrents() {
+            torrentStatus='loading';
             if(torrentCollection) torrentCollection.cancel();
             var gen = ++torrentGeneration;
             torrentRows = null; torrentSummary=null; torBody.empty(); message(torBody, 'Собираем раздачи и уточняем данные трекеров… До 15 секунд.');
@@ -941,7 +1025,7 @@
                 setTimeout:function(fn,ms){return setTimeout(fn,ms);},clearTimeout:function(id){clearTimeout(id);},now:Date.now,
                 ready:function(rows,summary){
                     if(dead || gen!==torrentGeneration) return;
-                    torrentRows=rows; torrentSummary=summary; renderTorrents();
+                    torrentStatus='ready'; torrentRows=rows; torrentSummary=summary; renderTorrents();
                     if(!rows.length) {action(torBody,'Повторить поиск','',loadTorrents); refreshFocus();}
                 }
             });
@@ -964,6 +1048,23 @@
         this.pause = function () { active = false; };
         this.stop = function () { active = false; };
         this.destroy = function () { dead = true; active = false; if(torrentCollection) torrentCollection.cancel(); fx.destroy(); scroll.destroy(); html.remove(); };
+        function playTorrent(r) {
+                            var identity=metadataIdentity(r);
+                            var hash=torrentInfoHash(r),choice=hash ? 'btih:'+hash : identity;
+                            var used=Object.assign({},historyRead(historyKey).torrentsUsed || {});used[choice]=true;
+                            remember({source:'Торренты',torrent:choice,torrentsUsed:used});pendingTorrent={key:historyKey,identity:identity};
+                            L.Torrent.back(function () {var recent=historyRead(historyKey);if(isSeries){if(recent.season && recent.season!==season) episodeFilter=0;season=recent.season || season;episode=recent.episode || episode;}drawControls();activate();}); L.Torrent.start(r, movie);
+        }
+        this.samantha = root.KVNWatchAssistantFactory({
+            read:function(){return {dead:dead,title:movie.title || movie.name,series:isSeries,season:season,episode:episode,episodeFilter:episodeFilter,
+                generation:generation,torrentGeneration:torrentGeneration,filmStatus:filmStatus,torrentStatus:torrentStatus,
+                streams:allStreams,torrents:displayTorrents(torrentRows || [],historyRead(historyKey),metadataIdentity,isSeries,season,episodeFilter).rows,torrentSummary:torrentSummary};},
+            badges:function(r){return torrentBadges(r,movie);},
+            seeds:function(r){var stats=freshStats(r);return stats.length?stats[0].seeders:seedCount(r);},
+            seedDetails:function(r){var stats=freshStats(r);return stats.length?stats.slice(0,5).map(function(s){return {label:trackerName(s.host),count:s.seeders,at:s.at,kind:'tracker'};}):[{label:'site',count:seedCount(r),at:null,kind:'site'}];},
+            episodeMatch:torrentMatch,
+            select:function(provider,row){if(dead)throw new Error('watch_not_active');if(provider==='filmix')playFilmix(row);else playTorrent(row);}
+        });
     }
     function open(movie, context) { L.Activity.push({component: 'kvn_watch', title: 'Смотреть', movie: movie, season: context && context.season, episode: context && context.episode, page: 1}); }
     function attach(e) {
